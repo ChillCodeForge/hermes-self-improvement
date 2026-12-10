@@ -10,58 +10,96 @@ from typing import BinaryIO
 
 from .errors import IntegrityError
 from .hermes_runner import parse_trajectory_record
-from .skill_use import MAX_SKILL_NAME_CHARS, skill_loads
+from .skill_use import MAX_SKILL_NAME_CHARS
 
 MAX_ROW_BYTES = 8 * 1024 * 1024
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_INPUT_FILES = 32
 _MAX_ALIASES = 16
-_RESPONSE_OPEN = "<tool_response>"
-_RESPONSE_CLOSE = "</tool_response>"
 _DECODER = json.JSONDecoder()
 
 
-def _receipts(turn: str) -> Iterator[str]:
-    """Read JSON before the closing tag (which may also appear inside skill text)."""
+def _blocks(turn: str, tag: str) -> Iterator[dict | None]:
+    """Parse JSON before the closing tag, even if the tag occurs inside JSON."""
+    opening, closing = f"<{tag}>", f"</{tag}>"
     cursor = 0
-    while (start := turn.find(_RESPONSE_OPEN, cursor)) != -1:
-        cursor = start + len(_RESPONSE_OPEN)
+    while (start := turn.find(opening, cursor)) != -1:
+        cursor = start + len(opening)
         while cursor < len(turn) and turn[cursor].isspace():
             cursor += 1
         try:
-            response, end = _DECODER.raw_decode(turn, cursor)
+            body, end = _DECODER.raw_decode(turn, cursor)
         except (ValueError, RecursionError):
+            yield None
             continue
-        close = end
-        while close < len(turn) and turn[close].isspace():
-            close += 1
-        if not turn.startswith(_RESPONSE_CLOSE, close):
+        while end < len(turn) and turn[end].isspace():
+            end += 1
+        if not turn.startswith(closing, end):
+            yield None
             continue
-        cursor = close + len(_RESPONSE_CLOSE)
-        if isinstance(response, dict) and response.get("name") == "skill_view":
-            result = response.get("content")
-            if isinstance(result, dict) and result.get("success") is True:
-                name, content = result.get("name"), result.get("content")
-                if isinstance(name, str) and isinstance(content, str) and content.strip():
-                    yield name
+        cursor = end + len(closing)
+        yield body if isinstance(body, dict) else None
+
+
+def _target_call(call: dict | None, targets: frozenset[str]) -> bool:
+    if not call or call.get("name") != "skill_view":
+        return False
+    arguments = call.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(arguments, dict):
+        return False
+    name = arguments.get("name")
+    # A linked-file request does not prove the skill instructions were read.
+    return (isinstance(name, str) and name.strip() in targets
+            and not arguments.get("file_path"))
+
+
+def _skill_receipt(response: dict | None, targets: frozenset[str]) -> bool:
+    if not response or response.get("name") != "skill_view":
+        return False
+    result = response.get("content")
+    if not isinstance(result, dict) or result.get("success") is not True:
+        return False
+    name, content = result.get("name"), result.get("content")
+    return isinstance(name, str) and name in targets and isinstance(content, str) and bool(content.strip())
+
+
+def _confirmed(calls: list[dict | None], replies: list[dict | None], targets: frozenset[str]) -> bool:
+    # Hermes v0.22.2 retains result IDs but omits call IDs. Only a one-to-one
+    # group is unambiguous in that format; never match a parallel group by name.
+    if (len(calls) == len(replies) == 1 and calls[0]
+            and "id" not in calls[0]):
+        return _target_call(calls[0], targets) and _skill_receipt(replies[0], targets)
+    call_ids = Counter(call["id"] for call in calls if call and isinstance(call.get("id"), str))
+    reply_ids = Counter(reply["tool_call_id"] for reply in replies
+                        if reply and isinstance(reply.get("tool_call_id"), str))
+    pending = {call["id"] for call in calls if call and isinstance(call.get("id"), str)
+               and call["id"] and call_ids[call["id"]] == 1 and _target_call(call, targets)}
+    return any(reply and isinstance(key := reply.get("tool_call_id"), str)
+               and key in pending and reply_ids[key] == 1 and _skill_receipt(reply, targets)
+               for reply in replies)
 
 
 def classify(record: dict, targets: frozenset[str]) -> str:
     parsed = parse_trajectory_record(record)
     requested = targets.intersection(parsed.skills_viewed)
     if requested:
-        # Match only tool-role receipts. Failed requests, missing replies and old
-        # response formats are not proof that the content reached the agent.
-        pending = False
+        calls: list[dict | None] = []
+        replies: list[dict | None] = []
         for turn in record["conversations"]:
-            if turn["from"] == "gpt":
-                pending = bool(targets.intersection(skill_loads((turn,))[0]))
-            elif turn["from"] == "tool":
-                if pending and any(name in targets for name in _receipts(turn["value"])):
-                    return "confirmed"
-            else:
-                pending = False
-        return "requested_unconfirmed"
+            if turn["from"] == "tool":
+                if calls:
+                    replies.extend(_blocks(turn["value"], "tool_response"))
+                continue
+            if calls and _confirmed(calls, replies, targets):
+                return "confirmed"
+            calls = list(_blocks(turn["value"], "tool_call")) if turn["from"] == "gpt" else []
+            replies = []
+        return "confirmed" if calls and _confirmed(calls, replies, targets) else "requested_unconfirmed"
     if parsed.partial or not parsed.completed or not parsed.assistant_turns:
         return "unobserved"
     return "no_request"
