@@ -506,3 +506,5 @@ re-test with a stronger solver model is the other open option from F30.
 An evaluation report is not sufficient on its own to establish operational
 safety: benchmark quality, evaluator key custody, filesystem isolation,
 independent role identities, and the runner's environment must also be trusted.
+
+For a small diagnostic of autonomous skill loading (F30), see [Skill discovery pilot](skill-discovery-pilot.md).
