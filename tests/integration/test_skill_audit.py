@@ -85,3 +85,34 @@ def test_detached_tool_receipt_is_not_attributed_to_an_earlier_request():
     record = trajectory(reply=success())
     record["conversations"].insert(2, {"from": "gpt", "value": "Unrelated turn."})
     assert skill_audit.classify(record, frozenset({"returns"})) == "requested_unconfirmed"
+
+
+def test_parallel_receipt_must_belong_to_the_target_call():
+    targets = frozenset({"returns", "shop/returns"})
+
+    def classify(*, with_ids, response_id):
+        record = trajectory()
+        requests = [
+            {"name": "skill_view", "arguments": {"name": "shop/returns"}},
+            {"name": "skill_view", "arguments": {"name": "other/returns"}},
+        ]
+        if with_ids:
+            for request, call_id in zip(requests, ("target", "other")):
+                request["id"] = call_id
+        record["conversations"][1]["value"] = "\n".join(tagged("tool_call", call) for call in requests)
+        record["conversations"].insert(2, {"from": "tool", "value": tagged(
+            "tool_response", {"tool_call_id": response_id, "name": "skill_view", "content": success()}
+        )})
+        return skill_audit.classify(record, targets)
+
+    assert classify(with_ids=False, response_id="other") == "requested_unconfirmed"
+    assert classify(with_ids=True, response_id="other") == "requested_unconfirmed"
+    assert classify(with_ids=True, response_id="target") == "confirmed"
+
+
+def test_linked_file_does_not_confirm_skill_instructions():
+    record = trajectory(reply=success())
+    record["conversations"][1]["value"] = tagged("tool_call", {
+        "name": "skill_view", "arguments": {"name": "returns", "file_path": "references/example.md"},
+    })
+    assert skill_audit.classify(record, frozenset({"returns"})) == "requested_unconfirmed"
